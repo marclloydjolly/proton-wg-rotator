@@ -55,10 +55,31 @@ def run(args: argparse.Namespace) -> int:
     print(f"  rollback_wait      : {policy.rollback_wait_seconds}s")
     print()
 
+    # Measured-performance state (populated by swap-check's probes).
+    if state.perf_samples or state.perf_swap_events:
+        recent = state.perf_samples[-5:]
+        print("Performance (recent probes, newest last):")
+        for s in recent:
+            rtt = f"{s.get('rtt_ms'):.0f}ms" if s.get("rtt_ms") is not None else "no-reply"
+            tag = f"{s.get('load_mbit', 0):.0f}Mbit" if s.get("loaded") else "idle"
+            flag = "BAD " if s.get("bad") else "ok  "
+            print(f"  {s.get('ts', '?')}  {flag} rtt={rtt:<8} loss={s.get('loss_pct', 0):.0f}% load={tag}")
+        if state.perf_swap_events:
+            print(f"  perf swaps (recent)  : {', '.join(state.perf_swap_events[-5:])}")
+        if state.perf_cooldown:
+            print(f"  perf cooldown exits  : {', '.join(state.perf_cooldown.keys())}")
+        print()
+
+    from ..api import ProtonClient
+
+    client = ProtonClient(paths.session_file)
+    if not client.is_logged_in():
+        print("Not logged in. Run `protonwg login` first.", file=sys.stderr)
+        return 1
     try:
-        loads = fetch_loads()
+        loads = fetch_loads(client)
     except Exception as exc:
-        print(f"Could not fetch /vpn/loads: {exc}", file=sys.stderr)
+        print(f"Could not fetch live server metrics: {exc}", file=sys.stderr)
         return 1
 
     decision = decide(lib.pool, loads, pubkey, age, state, policy)
