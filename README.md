@@ -32,7 +32,7 @@ Four cooperating pieces — one manual, three on systemd timers:
   │ (once, manual)  │   │  (nightly)   │   │  (every 5m)  │   │  (every 30s) │
   │                 │   │              │   │              │   │              │
   │ - SRP login     │   │ - Rotate     │   │ - Poll       │   │ - Ping       │
-  │ - One Ed25519   │   │   cert near  │   │   /vpn/loads │   │   8.8.8.8    │
+  │ - One Ed25519   │   │   cert near  │   │   live loads │   │   8.8.8.8    │
   │   key + one     │   │   expiry     │   │ - Rank pool  │   │ - If fail:   │
   │   cert (365d)   │   │ - Replace    │   │ - Swap if    │   │   stop wg0,  │
   │ - Pick N pool   │   │   dead       │   │   ≥20% score │   │   bootstrap- │
@@ -56,7 +56,7 @@ Four cooperating pieces — one manual, three on systemd timers:
 - **`health-check`** is for *liveness* — self-heal when the active tunnel dies.
   Runs every 30 seconds with a cheap ICMP probe (no API calls in the happy
   path). Critically, when the probe fails it **stops `wg0` first** so the LAN
-  default route is restored, *then* queries `/vpn/loads` to pick a replacement.
+  default route is restored, *then* queries `/vpn/v1/logicals` to pick a replacement.
   That breaks the chicken-and-egg problem where the thing that's broken is also
   the only route out.
 
@@ -431,7 +431,7 @@ leans on that:
   run, or user manually swapped to a non-pool config). Forces a swap to the
   best candidate so the rotator has a known baseline.
 - **`error`** — no live candidates at all (e.g. your entire pool is marked
-  offline, probably a network issue with fetching `/vpn/loads`).
+  offline, probably a network issue with fetching `/vpn/v1/logicals`).
 
 ### Rollback
 
