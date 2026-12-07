@@ -468,14 +468,29 @@ adapter crashes against modern urllib3. The code already works around this
 via `TLSPinning=False`; if you see it, you're likely running an older
 checkout — `git pull && .venv/bin/pip install -e .`.
 
-**"App version no longer supported" (Code 5003)** — Proton has bumped the
-required minimum. Edit `APP_VERSION` in `src/protonwg/api.py` to something
-current like `linux-vpn@4.X.Y` (check the official Proton Linux client for
-the real version string).
+**"App version no longer supported" (Code 5003)** — Proton enforces a
+minimum app version per client *and periodically retires whole client
+identities*. In Dec 2026 it deprecated the entire `linux-vpn@` slug —
+**every** version was rejected (even absurdly high ones), not just old
+releases, so bumping the version number could not recover from it.
+
+**The tool now self-heals this automatically.** When any call — including a
+session-token refresh — is rejected on app version, it probes newer versions
+of the current client slug, then falls back to other official slugs, adopts
+the first one Proton accepts, and persists it to `state/appversion` (which is
+preferred over the compiled-in default from then on). The current default is
+`windows-vpn@5.0.0`.
+
+So you normally don't need to do anything. To pin a value by hand, write it
+to `state/appversion` (`echo 'windows-vpn@5.0.0' > state/appversion`) or edit
+`APP_VERSION` in `src/protonwg/api.py`. If you see this error persist and
+*every* identity is being rejected, your refresh token may genuinely be
+expired — run `protonwg logout && protonwg login`.
 
 **CAPTCHA (Code 9001)** — log in via your browser at
-`account.protonvpn.com` once, then retry. Using a `web-*` app version
-string triggers this; keep the `linux-vpn@…` prefix.
+`account.protonvpn.com` once, then retry. A `web-*` app-version string can
+trigger this, so the tool impersonates a desktop client slug
+(`windows-vpn@…`) instead.
 
 **`wg show` returns nothing** for `protonwg swap-status` — you're running
 as a non-root user and don't have passwordless sudo for `wg`. The status
@@ -523,9 +538,11 @@ and replace `wg0.conf`.
 ## Disclaimer
 
 **Not affiliated with Proton AG.** This tool reverse-engineers the same
-unauthenticated and authenticated HTTP endpoints Proton's own Linux client
-uses. Proton can change those endpoints at any time; if they do, this tool
-will break until someone updates the constants in `api.py` / `hotloop.py`.
+unauthenticated and authenticated HTTP endpoints Proton's own clients use.
+Proton periodically raises the minimum app version and even retires whole
+client identities; the tool self-heals those app-version/slug rejections
+automatically (see [Troubleshooting](#common-problems)). A deeper change to
+the endpoints themselves will still break it until someone updates `api.py`.
 
 Use within Proton's Terms of Service. The cert-issuance flow this tool
 uses is exactly what Proton's own Linux client does — one cert per device,

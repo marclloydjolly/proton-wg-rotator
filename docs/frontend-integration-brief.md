@@ -208,18 +208,23 @@ activity" panel.
 
 ### 4.3 Live Proton server load — unauthenticated, no rotator needed
 
-Independently of the rotator, the frontend can hit Proton's public loads
-endpoint directly:
+**Prefer the rotator's own `/pool` (or `/state`) endpoint** for live
+ranking — it already fetches and caches this for you with a working,
+self-healed app-version.
+
+Hitting Proton directly is no longer straightforward: the old
+unauthenticated `/vpn/loads` endpoint now returns an empty list, and the
+live data lives behind the **authenticated** `/vpn/v1/logicals` (Bearer
+token + a current client app-version — Proton retired the `linux-vpn@` slug;
+the rotator uses `windows-vpn@5.0.0`). So there is no clean no-auth direct
+call anymore — go through the rotator API:
 
 ```bash
-curl -sSf -H 'x-pm-appversion: linux-vpn@4.13.1' \
-  https://vpn-api.proton.me/vpn/loads
+curl -sSf http://127.0.0.1:8787/pool      # live pool with Score/Load, already ranked
 ```
 
-Returns `{"LogicalServers":[{"ID":"…","Load":42,"Score":1.6,"Status":1}, …], "Code":1000}`.
-No auth, ~2.5MB response. Join `ID` to
-`library.json:pool[i].logical_id` for live pool ranking. Don't hammer
-it — every 30 s is plenty; every 5 s is rude.
+Each entry joins to `library.json:pool[i].logical_id`. The server caches
+~1 s, so there's no need to hammer it.
 
 **Important semantic:** in Proton's ranking, **lower `Score` is
 better** (they use `min(key=score)` in their own client). `Load` is
