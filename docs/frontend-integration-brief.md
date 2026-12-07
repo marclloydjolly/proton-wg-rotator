@@ -126,8 +126,8 @@ Notes for the frontend:
   public key, not yours. This is how you correlate a pool entry with
   the currently-active tunnel: match `wg show wg0`'s peer pubkey
   against `pool[i].peer_public_key`.
-- **`pool[i].logical_id`** is what you join against `/vpn/loads` (see
-  §5) to get live score/load.
+- **`pool[i].logical_id`** is what you join against the live-metrics data
+  (the rotator's `/pool` / `/state`, see §5) to get live score/load.
 - **`features`** is a bitmask: `1`=Secure Core, `2`=Tor, `4`=P2P,
   `8`=Streaming, `16`=IPv6. Standard rotation excludes Secure Core / Tor.
 
@@ -208,18 +208,23 @@ activity" panel.
 
 ### 4.3 Live Proton server load — unauthenticated, no rotator needed
 
-Independently of the rotator, the frontend can hit Proton's public loads
-endpoint directly:
+**Prefer the rotator's own `/pool` (or `/state`) endpoint** for live
+ranking — it already fetches and caches this for you with a working,
+self-healed app-version.
+
+Hitting Proton directly is no longer straightforward: the old
+unauthenticated `/vpn/loads` endpoint now returns an empty list, and the
+live data lives behind the **authenticated** `/vpn/v1/logicals` (Bearer
+token + a current client app-version — Proton retired the `linux-vpn@` slug;
+the rotator uses `windows-vpn@5.0.0`). So there is no clean no-auth direct
+call anymore — go through the rotator API:
 
 ```bash
-curl -sSf -H 'x-pm-appversion: linux-vpn@4.13.1' \
-  https://vpn-api.proton.me/vpn/loads
+curl -sSf http://127.0.0.1:8787/pool      # live pool with Score/Load, already ranked
 ```
 
-Returns `{"LogicalServers":[{"ID":"…","Load":42,"Score":1.6,"Status":1}, …], "Code":1000}`.
-No auth, ~2.5MB response. Join `ID` to
-`library.json:pool[i].logical_id` for live pool ranking. Don't hammer
-it — every 30 s is plenty; every 5 s is rude.
+Each entry joins to `library.json:pool[i].logical_id`. The server caches
+~1 s, so there's no need to hammer it.
 
 **Important semantic:** in Proton's ranking, **lower `Score` is
 better** (they use `min(key=score)` in their own client). `Load` is
@@ -272,7 +277,7 @@ Prioritised, roughly by usefulness:
    `curl -s https://1.1.1.1/cdn-cgi/trace` to confirm you're on Proton
    and which POP. Complements the WAN tester perfectly.
 3. **Pool ranking with live scores** — 15 pool rows sorted by live
-   `Score` from `/vpn/loads`, current entry highlighted.
+   `Score` from the rotator's `/pool`, current entry highlighted.
 4. **Cert status** — serial, days-to-expiry, colour-code if <30d.
 5. **Last swap** — timestamp, target, result — from `hotloop.json`.
 6. **Recent activity feed** — last N health-check + swap-check journal
@@ -508,9 +513,8 @@ cat $PROJECT/state/hotloop.json    # last swap event
 sudo wg show wg0 dump              # tab-separated peer state
 sudo wg show wg0                   # human-readable
 
-# Live Proton server load (no auth)
-curl -sSf -H 'x-pm-appversion: linux-vpn@4.13.1' \
-  https://vpn-api.proton.me/vpn/loads
+# Live Proton server load — via the rotator (it handles auth + app-version)
+curl -sSf http://127.0.0.1:8787/pool
 
 # Trigger actions (needs root or scoped sudoers)
 sudo systemctl start protonwg-health-check.service   # test tunnel now

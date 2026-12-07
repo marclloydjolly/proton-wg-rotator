@@ -21,8 +21,11 @@ from typing import Literal
 
 from .library import PoolEntry
 
-APP_VERSION = "linux-vpn@4.19.1"
-USER_AGENT = "ProtonVPN/4.19.1 (Linux; Ubuntu)"
+# Kept in sync with api.py for reference; the live values the client sends come
+# from api.py (and the self-healed state/appversion). See api.py for why the
+# "linux-vpn@" slug was abandoned.
+APP_VERSION = "windows-vpn@5.0.0"
+USER_AGENT = "ProtonVPN/5.0.0 (Windows NT 10.0; Win64; x64)"
 
 Action = Literal["stay", "swap", "emergency_swap", "bootstrap_swap", "error"]
 
