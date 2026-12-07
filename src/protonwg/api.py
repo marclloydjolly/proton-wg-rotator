@@ -25,14 +25,18 @@ from ._fsutil import chown_to_parent_owner
 from .appversion import (
     VERSION_PROBE_ENDPOINT,
     VERSION_REJECTED_MARKERS,
-    candidate_versions,
-    ver_tuple,
+    candidate_appversions,
 )
 
-# See research notes: Linux-app version string; web-* triggers CAPTCHA (code 9001).
+# The x-pm-appversion we send impersonates an official Proton client so the API
+# serves full data (Score/Load + WG cert issuance). Proton retires old client
+# identities: it force-deprecated the whole "linux-vpn@" slug in Dec 2026
+# (every version rejected), so we use a live slug. When this one is rejected the
+# session self-heals across both version and slug (see candidate_appversions);
+# the healed value is persisted to state/appversion and preferred thereafter.
 API_URL = "https://vpn-api.proton.me"
-APP_VERSION = "linux-vpn@4.19.1"
-USER_AGENT = "ProtonVPN/4.19.1 (Linux; Ubuntu)"
+APP_VERSION = "windows-vpn@5.0.0"
+USER_AGENT = "ProtonVPN/5.0.0 (Windows NT 10.0; Win64; x64)"
 
 # Proton API error strings we recognise as "access token expired, try refresh".
 # We match on substring because ProtonError exposes the message as str() only.
@@ -117,13 +121,16 @@ class ProtonClient:
             return None
 
     def _effective_appversion(self) -> str:
-        """The app version to send: a self-healed one if newer, else the
-        compiled-in constant (a deploy that bumps the constant wins over a
-        stale persisted value)."""
-        persisted = self._read_persisted_appversion()
-        if persisted and ver_tuple(persisted) >= ver_tuple(APP_VERSION):
-            return persisted
-        return APP_VERSION
+        """The app version to send: the self-healed value if one is persisted,
+        else the compiled-in constant.
+
+        A persisted value is always preferred because the healer only writes a
+        value the live API actually accepted — empirically known-good beats a
+        hardcoded guess, and across-slug it can't be ordered by version anyway
+        (a healed "Other" has no version tuple). If a persisted value later goes
+        stale, the next call fails and re-heals, overwriting it; the constant is
+        only the default for a fresh install with nothing persisted yet."""
+        return self._read_persisted_appversion() or APP_VERSION
 
     def _persist_appversion(self, appversion: str) -> None:
         try:
@@ -152,11 +159,13 @@ class ProtonClient:
         return Session.load(dump, TLSPinning=False)
 
     def _heal_appversion(self, sess: Session) -> bool:
-        """Proton rejected our app version. Probe newer ones; on the first the
-        server accepts, update the live session header, persist it, and report
-        success so the caller can retry. Returns False if none worked."""
+        """Proton rejected our app version. Probe accepted alternatives (higher
+        versions of the same slug, then other official client slugs); on the
+        first the server accepts, update the live session header, persist it,
+        and report success so the caller can retry. Returns False if none
+        worked. Used when the access token is still valid (authed probe)."""
         start = self._effective_appversion()
-        for cand in candidate_versions(start):
+        for cand in candidate_appversions(start):
             sess.s.headers["x-pm-appversion"] = cand
             try:
                 sess.api_request(VERSION_PROBE_ENDPOINT)
@@ -166,6 +175,45 @@ class ProtonClient:
             return True
         sess.s.headers["x-pm-appversion"] = start  # restore
         return False
+
+    def _refresh_session(self, sess: Session) -> None:
+        """Refresh the access token via the long-lived refresh token.
+
+        If Proton rejects the refresh on app-version grounds (it periodically
+        retires whole client slugs), heal *through the refresh call itself*:
+        ``_heal_appversion`` can't help here because it probes an authed
+        endpoint and our access token is already dead, whereas ``refresh()``
+        validates the app version before it touches the refresh token, so a
+        version-rejected refresh does NOT consume the token and we can safely
+        try accepted identities in turn. The first that refreshes wins and is
+        persisted. Raises ProtonError if refresh fails for any non-version
+        reason (e.g. the refresh token really is expired) or nothing is
+        accepted — the caller turns that into a 'run login' message."""
+        try:
+            sess.refresh()
+            return
+        except ProtonError as exc:
+            if not any(m in str(exc) for m in VERSION_REJECTED_MARKERS):
+                raise
+
+        start = self._effective_appversion()
+        last_exc: ProtonError | None = None
+        for cand in candidate_appversions(start):
+            sess.s.headers["x-pm-appversion"] = cand
+            try:
+                sess.refresh()
+            except ProtonError as exc:
+                if any(m in str(exc) for m in VERSION_REJECTED_MARKERS):
+                    last_exc = exc
+                    continue  # this identity also retired — try the next
+                raise  # a real refresh failure (dead token, etc.) — give up
+            self._persist_appversion(cand)
+            return
+
+        sess.s.headers["x-pm-appversion"] = start  # restore
+        raise last_exc if last_exc is not None else ProtonError(
+            {"Code": 5003, "Error": "No accepted app version found during refresh."}
+        )
 
     def _save(self) -> None:
         if self._session is None:
@@ -231,7 +279,7 @@ class ProtonClient:
                 if not is_auth_expired or _retried_after_refresh:
                     raise
                 try:
-                    sess.refresh()
+                    self._refresh_session(sess)
                 except ProtonError as refresh_exc:
                     raise ProtonAuthRefreshFailed(
                         "Cached session expired and refresh failed "
