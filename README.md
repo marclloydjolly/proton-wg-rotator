@@ -46,7 +46,13 @@ Four cooperating pieces — one manual, three on systemd timers:
 
 - **`swap-check`** is for *optimisation* — rotate to a better server when one
   exists. Runs every 5 minutes, respects hysteresis (default 20% better, 30 min
-  cooldown), needs internet to reach `/vpn/loads`.
+  cooldown), needs internet to reach the live-metrics endpoint. It optimises on
+  **two** signals: Proton's advertised Score/Load, **and** measured real-world
+  performance (a cheap latency/loss probe through the live tunnel). A congested
+  exit can keep a healthy-looking Score while actually delivering seconds of
+  latency-under-load — when the probe sees that sustained, swap-check moves off
+  it even though the Score alone wouldn't justify it. See
+  [Performance-aware swapping](#performance-aware-swapping).
 - **`health-check`** is for *liveness* — self-heal when the active tunnel dies.
   Runs every 30 seconds with a cheap ICMP probe (no API calls in the happy
   path). Critically, when the probe fails it **stops `wg0` first** so the LAN
@@ -228,6 +234,34 @@ ExecStart=/opt/proton-wg-rotator/.venv/bin/protonwg swap-check --min-improvement
 
 Then `sudo systemctl daemon-reload`.
 
+### Performance-aware swapping
+
+Proton's `Score`/`Load` is what Proton *advertises*, not what the exit
+actually delivers. A congested exit can keep a healthy-looking Load while
+real throughput collapses and latency-under-load blows out to seconds —
+score-based rotation never notices. So each `swap-check` run also takes a
+**cheap measured-performance probe** through the live tunnel and will swap
+off a genuinely bad exit even when its Score looks fine.
+
+- **Cheap, no throttling.** A short ICMP burst — never a bandwidth test
+  (sustained big transfers are exactly what makes Proton throttle the exit
+  IP, which would corrupt the measurement).
+- **Measured under load only.** The probe reads the interface byte-counters
+  around the burst; a latency sample only counts when the tunnel was actually
+  carrying traffic, because a congested exit still pings fine when idle (so
+  idle samples are ignored, not treated as "good").
+- **A tick is "bad"** when loaded RTT exceeds `max(250 ms, 3× baseline)` or
+  packet loss exceeds 3%.
+- **Hysteresis + backoff (no flip-flop).** It swaps only on *sustained* bad
+  (default: bad in ≥3 of the last 4 loaded samples, ~12 min), then applies an
+  exponential dwell between performance swaps (15 → 30 → 60 min, cap 2 h), a
+  circuit breaker that halts after 4 swaps/hour, and a cooldown so it can't
+  bounce straight back to the exit it just left.
+
+Every threshold is a `--perf-*` flag (see `protonwg swap-check --help`), and
+`--perf-disable` reverts to score-only rotation. Recent probes, performance
+swaps, and cooldowns are visible in `protonwg swap-status`.
+
 ---
 
 ## Daily operations
@@ -274,8 +308,10 @@ protonwg refresh            Nightly maintenance: rotate cert if near expiry,
                             replace dead servers, re-render configs.
 protonwg list               Pretty-print the current pool + cert expiry.
 
-protonwg swap-check         Optimisation loop: poll /vpn/loads, swap if a
-                            better pool entry exists (≥20% score win, default).
+protonwg swap-check         Optimisation loop: rank the pool on Proton's live
+                            Score/Load AND probe real tunnel performance; swap
+                            if a better pool entry exists (≥20% score win) or
+                            the current exit measures sustained-bad.
 protonwg swap-status        Preview what swap-check would decide now.
 protonwg health-check       Liveness probe: ping the internet; on failure,
                             stop wg0 and bootstrap-swap to the best alive
@@ -382,8 +418,12 @@ leans on that:
 
 - **`stay`** — current is already the best, or no candidate is
   `min-improvement` better, or cooldown not elapsed.
-- **`swap`** — a live candidate is significantly better *and* the cooldown
-  is clear.
+- **`swap`** — either a live candidate is significantly better by Score *and*
+  the cooldown is clear, **or** the measured-performance probe found the
+  current exit sustained-bad (latency/loss under load). The performance path
+  bypasses the Score threshold — a congested exit still scores well — but
+  applies its own hysteresis + exponential backoff instead (see
+  [Performance-aware swapping](#performance-aware-swapping)).
 - **`emergency_swap`** — current peer is offline OR handshake is older than
   `dead_handshake_seconds` (5 min default). Cooldown and threshold are
   bypassed.

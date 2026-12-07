@@ -37,7 +37,7 @@ Three of them run on systemd timers; one is manual.
 |---|---|---|---|---|
 | `protonwg init` | Manual, once | — | `marcjolly` | Bootstrap: login, generate identity, register cert, build initial pool. |
 | `protonwg refresh` | `protonwg-refresh.timer` | Nightly 02:30 UTC | `marcjolly` | Rotate cert near expiry, replace dead servers, re-render configs. |
-| `protonwg swap-check` | `protonwg-swap-check.timer` | Every 5 min | `root` | Poll `/vpn/loads`, swap to a better pool entry if ≥20% score improvement. |
+| `protonwg swap-check` | `protonwg-swap-check.timer` | Every 5 min | `root` | Rank the pool on live Score/Load and probe real tunnel performance; swap to a better entry (≥20% score win) or off an exit measuring sustained-bad. |
 | `protonwg health-check` | `protonwg-health-check.timer` | Every 30 sec | `root` | Ping 8.8.8.8. On failure, stop wg0 (restores LAN default route), bootstrap-swap to best. |
 
 `refresh` runs as the unprivileged user (only touches user-space files and
@@ -136,7 +136,7 @@ Notes for the frontend:
 **Location:** `/home/marcjolly/proton-wg-rotator/state/hotloop.json`
 **Permissions:** `0644`. Written by root (swap-check / health-check).
 
-Small, records the most recent swap:
+Records the most recent swap plus the measured-performance history:
 
 ```json
 {
@@ -144,12 +144,39 @@ Small, records the most recent swap:
   "last_swap_at": "2026-04-23T08:31:06+00:00",
   "last_swap_target_logical": "UK#309",
   "last_swap_result": "ok",
-  "swap_count_total": 3
+  "swap_count_total": 3,
+  "perf_samples": [
+    {"ts": "2026-04-23T08:30:41+00:00", "logical_id": "…",
+     "rtt_ms": 62.0, "loss_pct": 0.0, "load_mbit": 4.0,
+     "loaded": true, "bad": false}
+  ],
+  "perf_baselines": {"<logical_id>": 57.2},
+  "perf_swap_events": ["2026-04-23T07:55:00+00:00"],
+  "perf_cooldown": {"<logical_id>": "2026-04-23T07:55:00+00:00"}
 }
 ```
 
 `last_swap_result` is `"ok"` | `"rolled_back"` | `"failed"`. Use for a
 "last swap N minutes ago, was OK" indicator.
+
+The `perf_*` fields drive performance-aware swapping (added alongside
+score-based rotation):
+
+- **`perf_samples`** — a rolling window of recent probes (newest last, ~40
+  kept). `loaded` means the tunnel was carrying traffic when the sample was
+  taken; only loaded samples are judged (idle latency on a congested exit
+  looks fine). `bad` is the per-sample verdict. Good for a little
+  latency/loss sparkline, or a "measured health" dot distinct from Proton's
+  advertised Score.
+- **`perf_baselines`** — per-exit healthy RTT (ms) the "bad" threshold is
+  relative to.
+- **`perf_swap_events`** — timestamps of performance-triggered swaps (feeds
+  the exponential backoff + circuit breaker).
+- **`perf_cooldown`** — exits recently swapped away from for poor
+  performance, excluded from re-selection for a while.
+
+All `perf_*` fields are optional/additive — older state files won't have
+them, so treat missing as empty.
 
 ### 3.3 `configs/gb-lon-NN.conf` — generated WireGuard configs
 
