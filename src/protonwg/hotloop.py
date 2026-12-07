@@ -79,6 +79,14 @@ class HotLoopState:
     last_swap_target_logical: str | None = None
     last_swap_result: str | None = None  # ok | rolled_back | failed
     swap_count_total: int = 0
+    # --- measured-performance swapping (see perf.py) -----------------------
+    # Rolling probe history (list of PerfSample dicts), per-exit healthy-RTT
+    # baselines, timestamps of performance-triggered swaps (for backoff +
+    # breaker), and exits recently swapped-away-from for poor performance.
+    perf_samples: list = field(default_factory=list)
+    perf_baselines: dict = field(default_factory=dict)
+    perf_swap_events: list = field(default_factory=list)
+    perf_cooldown: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "HotLoopState":
@@ -92,6 +100,10 @@ class HotLoopState:
             last_swap_target_logical=d.get("last_swap_target_logical"),
             last_swap_result=d.get("last_swap_result"),
             swap_count_total=int(d.get("swap_count_total", 0)),
+            perf_samples=list(d.get("perf_samples", [])),
+            perf_baselines=dict(d.get("perf_baselines", {})),
+            perf_swap_events=list(d.get("perf_swap_events", [])),
+            perf_cooldown=dict(d.get("perf_cooldown", {})),
         )
 
     def save(self, path: Path) -> None:
@@ -102,6 +114,10 @@ class HotLoopState:
             "last_swap_target_logical": self.last_swap_target_logical,
             "last_swap_result": self.last_swap_result,
             "swap_count_total": self.swap_count_total,
+            "perf_samples": self.perf_samples,
+            "perf_baselines": self.perf_baselines,
+            "perf_swap_events": self.perf_swap_events,
+            "perf_cooldown": self.perf_cooldown,
         }
         tmp = path.with_suffix(".tmp")
         with tmp.open("w") as fh:
@@ -160,6 +176,8 @@ def decide(
     policy: Policy,
     now: datetime | None = None,
     exclude_logical_ids: set[str] | None = None,
+    force_swap: bool = False,
+    force_reason: str = "",
 ) -> Decision:
     now = now or datetime.now(timezone.utc)
     exclude_logical_ids = exclude_logical_ids or set()
@@ -227,6 +245,46 @@ def decide(
             ),
             target=best.entry,
             target_metrics=best.metrics,
+            current_entry=current.entry,
+            current_metrics=current.metrics,
+            current_handshake_age_s=current_handshake_age_s,
+            ranked=ranked,
+        )
+
+    # Forced performance swap. The current exit handshakes fine and may even
+    # *score* well, but measured performance (see perf.py) says it's genuinely
+    # bad. Bypass the score-improvement and interval gates — the perf layer has
+    # already applied its own hysteresis + backoff — and move to the best live
+    # alternative that isn't the current exit or on perf cooldown. We never
+    # force onto nothing: if there's no alternative, stay.
+    if force_swap:
+        alt = [
+            c
+            for c in live
+            if c.entry.logical_id != current.entry.logical_id
+            and c.entry.logical_id not in exclude_logical_ids
+        ]
+        if not alt:
+            return Decision(
+                action="stay",
+                reason=(
+                    "Performance swap wanted but no alternative exit is available "
+                    f"(all excluded/cooled-down). Staying on {current.entry.logical_name}."
+                ),
+                current_entry=current.entry,
+                current_metrics=current.metrics,
+                current_handshake_age_s=current_handshake_age_s,
+                ranked=ranked,
+            )
+        alt_best = alt[0]
+        return Decision(
+            action="swap",
+            reason=force_reason or (
+                f"Performance swap: {current.entry.logical_name} underperforming; "
+                f"moving to {alt_best.entry.logical_name} (score {alt_best.metrics.score:.2f})."
+            ),
+            target=alt_best.entry,
+            target_metrics=alt_best.metrics,
             current_entry=current.entry,
             current_metrics=current.metrics,
             current_handshake_age_s=current_handshake_age_s,
