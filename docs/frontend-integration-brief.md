@@ -126,8 +126,8 @@ Notes for the frontend:
   public key, not yours. This is how you correlate a pool entry with
   the currently-active tunnel: match `wg show wg0`'s peer pubkey
   against `pool[i].peer_public_key`.
-- **`pool[i].logical_id`** is what you join against `/vpn/loads` (see
-  §5) to get live score/load.
+- **`pool[i].logical_id`** is what you join against the live-metrics data
+  (the rotator's `/pool` / `/state`, see §5) to get live score/load.
 - **`features`** is a bitmask: `1`=Secure Core, `2`=Tor, `4`=P2P,
   `8`=Streaming, `16`=IPv6. Standard rotation excludes Secure Core / Tor.
 
@@ -277,7 +277,7 @@ Prioritised, roughly by usefulness:
    `curl -s https://1.1.1.1/cdn-cgi/trace` to confirm you're on Proton
    and which POP. Complements the WAN tester perfectly.
 3. **Pool ranking with live scores** — 15 pool rows sorted by live
-   `Score` from `/vpn/loads`, current entry highlighted.
+   `Score` from the rotator's `/pool`, current entry highlighted.
 4. **Cert status** — serial, days-to-expiry, colour-code if <30d.
 5. **Last swap** — timestamp, target, result — from `hotloop.json`.
 6. **Recent activity feed** — last N health-check + swap-check journal
@@ -513,9 +513,8 @@ cat $PROJECT/state/hotloop.json    # last swap event
 sudo wg show wg0 dump              # tab-separated peer state
 sudo wg show wg0                   # human-readable
 
-# Live Proton server load (no auth)
-curl -sSf -H 'x-pm-appversion: linux-vpn@4.13.1' \
-  https://vpn-api.proton.me/vpn/loads
+# Live Proton server load — via the rotator (it handles auth + app-version)
+curl -sSf http://127.0.0.1:8787/pool
 
 # Trigger actions (needs root or scoped sudoers)
 sudo systemctl start protonwg-health-check.service   # test tunnel now
