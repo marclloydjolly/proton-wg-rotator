@@ -16,6 +16,7 @@ from ..hotloop import (
     get_current_peer_pubkey,
     get_handshake_age_seconds,
     get_tunnel_snapshot,
+    rank_pool,
 )
 from ..library import Library
 from ..notifier import (
@@ -184,6 +185,9 @@ def _thresholds_from_args(args: argparse.Namespace) -> perfmod.PerfThresholds:
         rtt_floor_ms=args.perf_rtt_floor_ms,
         rtt_mult=args.perf_rtt_mult,
         load_min_mbit=args.perf_load_min_mbit,
+        active_min_mbit=args.perf_active_min_mbit,
+        load_tier_floor=args.perf_load_tier_floor,
+        load_tier_gap=args.perf_load_tier_gap,
         window=args.perf_window,
         need=args.perf_need,
         backoff_base_min=args.perf_backoff_base_min,
@@ -198,23 +202,53 @@ def _thresholds_from_args(args: argparse.Namespace) -> perfmod.PerfThresholds:
 def _take_perf_sample(
     args: argparse.Namespace, logical_id: str, th: perfmod.PerfThresholds, baseline: float | None
 ) -> perfmod.PerfSample:
-    """Counter-bracketed ICMP burst: RTT/loss, plus organic load during the burst."""
+    """
+    Probe the current exit. Two modes:
+
+    * **Active (default):** pull a small bounded download through the tunnel while
+      pinging concurrently, so throughput *and* latency-under-load are measured
+      every tick — not just when the user happens to be downloading. Throughput
+      is the signal that catches a congested-but-not-lossy (slow) exit.
+    * **Passive (``--perf-active-disable``):** the original counter-bracketed ICMP
+      burst — a sample only counts as loaded if organic traffic happened to flow.
+    """
     before = get_tunnel_snapshot(args.interface)
     t0 = time.time()
-    rtt, loss = perfmod.probe_latency(
-        args.perf_anchor,
-        count=args.perf_ping_count,
-        interval=args.perf_ping_interval,
-        timeout=args.perf_ping_timeout,
-    )
+    throughput_mbit: float | None = None
+    if not args.perf_active_disable:
+        url = f"{args.perf_active_url}{args.perf_active_bytes}"
+        rtt, loss, throughput_mbit = perfmod.active_probe(
+            args.perf_anchor,
+            url,
+            max_seconds=args.perf_active_max_seconds,
+            ping_count=args.perf_ping_count,
+            ping_interval=args.perf_ping_interval,
+            ping_timeout=args.perf_ping_timeout,
+        )
+    else:
+        rtt, loss = perfmod.probe_latency(
+            args.perf_anchor,
+            count=args.perf_ping_count,
+            interval=args.perf_ping_interval,
+            timeout=args.perf_ping_timeout,
+        )
     elapsed = max(time.time() - t0, 0.001)
     after = get_tunnel_snapshot(args.interface)
-    load_mbit = 0.0
-    if None not in (before.rx_bytes, before.tx_bytes, after.rx_bytes, after.tx_bytes):
-        delta = (after.rx_bytes - before.rx_bytes) + (after.tx_bytes - before.tx_bytes)
-        load_mbit = perfmod.mbit_per_s(max(delta, 0), elapsed)
-    loaded = load_mbit >= th.load_min_mbit
-    bad = perfmod.classify_bad(rtt, loss, loaded, baseline, th)
+
+    if throughput_mbit is not None:
+        # The active pull is the authoritative load figure; it also means the
+        # ping overlapped real traffic, so this sample is genuinely loaded.
+        load_mbit = throughput_mbit
+        loaded = True
+    else:
+        # Passive mode, or the active pull moved no bytes: fall back to the
+        # organic byte-counter delta over the probe window.
+        load_mbit = 0.0
+        if None not in (before.rx_bytes, before.tx_bytes, after.rx_bytes, after.tx_bytes):
+            delta = (after.rx_bytes - before.rx_bytes) + (after.tx_bytes - before.tx_bytes)
+            load_mbit = perfmod.mbit_per_s(max(delta, 0), elapsed)
+        loaded = load_mbit >= th.load_min_mbit
+    bad = perfmod.classify_bad(rtt, loss, loaded, baseline, th, throughput_mbit=throughput_mbit)
     return perfmod.PerfSample(
         ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         logical_id=logical_id,
@@ -257,14 +291,52 @@ def _maybe_perf_swap(
         state.perf_baselines[current_lid] = round(new_baseline, 2)
     state.perf_cooldown = perfmod.prune_cooldown(state.perf_cooldown, now, th)
 
-    verdict = perfmod.evaluate(samples, current_lid, state.perf_swap_events, th, now=now)
+    perf_verdict = perfmod.evaluate(samples, current_lid, state.perf_swap_events, th, now=now)
+
+    # ---- Load%-tier proactive signal (Proton's advertised Load) -------------
+    # Early warning: if our exit is busy *and* a clearly-less-loaded exit exists,
+    # move before throughput even collapses. Shares the same backoff/breaker.
+    cooled = perfmod.cooled_down_ids(state.perf_cooldown, now, th)
+    ranked = rank_pool(lib.pool, loads, current_pubkey)
+    current_load: int | None = None
+    alt_loads: list[int] = []
+    for c in ranked:
+        if c.is_current:
+            current_load = c.metrics.load
+        elif c.entry.logical_id not in cooled and c.metrics.status > 0:
+            alt_loads.append(c.metrics.load)
+    best_alt = min(alt_loads) if alt_loads else None
+
+    load_verdict = None
+    if not args.perf_load_tier_disable and current_load is not None:
+        overloaded = perfmod.load_tier_overloaded(current_load, best_alt, th)
+        state.perf_load_history = (
+            state.perf_load_history
+            + [{"ts": now.isoformat(timespec="seconds"), "logical_id": current_lid, "overloaded": overloaded}]
+        )[-40:]
+        load_verdict = perfmod.evaluate_load_tier(
+            state.perf_load_history, current_lid, current_load, best_alt,
+            state.perf_swap_events, th, now=now,
+        )
     state.save(paths.hotloop_state)
+
+    # Prefer a verdict that authorises a swap, then one that merely wants one.
+    candidates = [v for v in (perf_verdict, load_verdict) if v is not None]
+    verdict = (
+        next((v for v in candidates if v.may_swap), None)
+        or next((v for v in candidates if v.want_swap), None)
+        or perf_verdict
+    )
+    load_triggered = verdict is load_verdict
 
     load_tag = f"{sample.load_mbit:.0f}Mbit" if sample.loaded else "idle"
     rtt_tag = f"{sample.rtt_ms:.0f}ms" if sample.rtt_ms is not None else "no-reply"
+    protonload_tag = f"{current_load}%" if current_load is not None else "?"
+    bestalt_tag = f"{best_alt}%" if best_alt is not None else "none"
     print(
-        f"[PERF] probe rtt={rtt_tag} loss={sample.loss_pct:.0f}% load={load_tag} "
-        f"bad={sample.bad} :: {verdict.reason}"
+        f"[PERF] probe rtt={rtt_tag} loss={sample.loss_pct:.0f}% thru={load_tag} "
+        f"bad={sample.bad} | protonload={protonload_tag} best_alt={bestalt_tag} "
+        f":: {verdict.reason}"
     )
 
     if not verdict.want_swap:
@@ -286,7 +358,14 @@ def _maybe_perf_swap(
         return 0
 
     # Force a swap to the best live alternative, excluding perf-cooled exits.
-    exclude = perfmod.cooled_down_ids(state.perf_cooldown, now, th)
+    exclude = set(cooled)
+    if load_triggered and current_load is not None:
+        # A load-driven swap must actually land somewhere less loaded; exclude
+        # any exit that isn't materially lower-load than where we are, so we can
+        # never "swap" sideways onto an equally-busy exit.
+        for c in ranked:
+            if not c.is_current and (current_load - c.metrics.load) < th.load_tier_gap:
+                exclude.add(c.entry.logical_id)
     force_policy = Policy(min_improvement=0.0, min_interval_minutes=0, interface=policy.interface)
     decision = decide(
         lib.pool, loads, current_pubkey, handshake_age, state, force_policy,
@@ -393,4 +472,28 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
                    help="Circuit-breaker window in minutes (default 60).")
     g.add_argument("--perf-cooldown-min", type=int, default=30,
                    help="Exclude a swapped-away-from exit from re-selection this long (default 30).")
+    # ---- active-load probe (ground-truth throughput) ----------------------
+    g.add_argument("--perf-active-disable", action="store_true",
+                   help="Don't generate a small probe load; measure only organic traffic "
+                        "(latency/loss only, legacy passive behaviour).")
+    g.add_argument("--perf-active-url",
+                   default="https://speed.cloudflare.com/__down?bytes=",
+                   help="Base URL for the bounded download probe; the byte count is appended.")
+    g.add_argument("--perf-active-bytes", type=int, default=8_000_000,
+                   help="Bytes to pull per active probe — the cost bound (default 8 MB).")
+    g.add_argument("--perf-active-max-seconds", type=int, default=8,
+                   help="Hard time cap on the active probe download (default 8s).")
+    g.add_argument("--perf-active-min-mbit", type=float, default=15.0,
+                   help="Measured active-probe throughput below this (Mbit/s) is bad — "
+                        "catches a congested-but-not-lossy slow exit (default 15).")
+    # ---- Load%-tier proactive swap (Proton's advertised Load) -------------
+    g.add_argument("--perf-load-tier-disable", action="store_true",
+                   help="Don't proactively swap off a high-Load exit when a much "
+                        "lighter one is available.")
+    g.add_argument("--perf-load-tier-floor", type=int, default=55,
+                   help="Only consider the current exit overloaded at/above this Proton "
+                        "Load %% (default 55).")
+    g.add_argument("--perf-load-tier-gap", type=int, default=20,
+                   help="Proactively swap only if an alternative is at least this many "
+                        "Load points lower (default 20).")
     p.set_defaults(func=run)

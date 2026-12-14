@@ -87,6 +87,9 @@ class HotLoopState:
     perf_baselines: dict = field(default_factory=dict)
     perf_swap_events: list = field(default_factory=list)
     perf_cooldown: dict = field(default_factory=dict)
+    # Rolling Load%-tier observations (list of {ts, logical_id, overloaded})
+    # for proactive load-balancing hysteresis.
+    perf_load_history: list = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> "HotLoopState":
@@ -104,6 +107,7 @@ class HotLoopState:
             perf_baselines=dict(d.get("perf_baselines", {})),
             perf_swap_events=list(d.get("perf_swap_events", [])),
             perf_cooldown=dict(d.get("perf_cooldown", {})),
+            perf_load_history=list(d.get("perf_load_history", [])),
         )
 
     def save(self, path: Path) -> None:
@@ -118,6 +122,7 @@ class HotLoopState:
             "perf_baselines": self.perf_baselines,
             "perf_swap_events": self.perf_swap_events,
             "perf_cooldown": self.perf_cooldown,
+            "perf_load_history": self.perf_load_history,
         }
         tmp = path.with_suffix(".tmp")
         with tmp.open("w") as fh:

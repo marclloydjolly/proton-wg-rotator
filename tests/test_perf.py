@@ -210,6 +210,92 @@ def test_backoff_remaining():
     assert perf.backoff_remaining_minutes(events, NOW, TH) == 0.0
 
 
+# ---- active-load probe: throughput classification -------------------------
+
+
+def test_slow_throughput_is_bad_even_with_clean_latency():
+    # Congested-but-not-lossy: 4 Mbit under load, no loss, fine RTT -> bad.
+    assert perf.classify_bad(
+        60.0, loss_pct=0.0, loaded=True, baseline_ms=50.0, th=TH, throughput_mbit=4.0
+    )
+
+
+def test_healthy_throughput_is_good():
+    assert not perf.classify_bad(
+        60.0, loss_pct=0.0, loaded=True, baseline_ms=50.0, th=TH, throughput_mbit=200.0
+    )
+
+
+def test_unknown_throughput_is_ignored():
+    # None = probe moved no bytes (endpoint down); throughput says nothing, and
+    # with clean latency/loss this must not be judged bad.
+    assert not perf.classify_bad(
+        60.0, loss_pct=0.0, loaded=True, baseline_ms=50.0, th=TH, throughput_mbit=None
+    )
+
+
+def test_throughput_floor_not_applied_when_unloaded():
+    # Not loaded -> we bail before the throughput check regardless of the number.
+    assert not perf.classify_bad(
+        60.0, loss_pct=0.0, loaded=False, baseline_ms=50.0, th=TH, throughput_mbit=1.0
+    )
+
+
+# ---- Load%-tier proactive swap --------------------------------------------
+
+
+def test_load_tier_overloaded_fires_on_relative_gap():
+    # The real incident: current 64%, best alternative 33% -> move.
+    assert perf.load_tier_overloaded(64, 33, TH)
+
+
+def test_load_tier_not_overloaded_when_gap_small():
+    assert not perf.load_tier_overloaded(64, 50, TH)  # gap 14 < 20
+
+
+def test_load_tier_not_overloaded_below_floor():
+    assert not perf.load_tier_overloaded(40, 5, TH)  # below 55% floor
+
+
+def test_load_tier_no_alternative_is_not_overloaded():
+    assert not perf.load_tier_overloaded(90, None, TH)
+
+
+def _load_hist(logical_id="lidA", overloaded=True, n=1):
+    return [{"ts": NOW.isoformat(), "logical_id": logical_id, "overloaded": overloaded} for _ in range(n)]
+
+
+def test_sustained_overloaded_needs_3_of_4():
+    hist = _load_hist(overloaded=False, n=1) + _load_hist(overloaded=True, n=3)
+    s, over, n = perf.sustained_overloaded(hist, "lidA", TH)
+    assert s and over == 3 and n == 4
+
+
+def test_sustained_overloaded_not_on_two():
+    hist = _load_hist(overloaded=True, n=2) + _load_hist(overloaded=False, n=2)
+    s, _, _ = perf.sustained_overloaded(hist, "lidA", TH)
+    assert not s
+
+
+def test_sustained_overloaded_other_logical_ignored():
+    hist = _load_hist("lidB", overloaded=True, n=3)
+    s, _, n = perf.sustained_overloaded(hist, "lidA", TH)
+    assert not s and n == 0
+
+
+def test_evaluate_load_tier_authorises_when_sustained_and_clear():
+    hist = _load_hist(overloaded=True, n=4)
+    v = perf.evaluate_load_tier(hist, "lidA", 64, 33, [], TH, now=NOW)
+    assert v.want_swap and v.may_swap
+
+
+def test_evaluate_load_tier_backoff_holds_after_recent_swap():
+    hist = _load_hist(overloaded=True, n=4)
+    events = [(NOW - timedelta(minutes=5)).isoformat()]
+    v = perf.evaluate_load_tier(hist, "lidA", 64, 33, events, TH, now=NOW)
+    assert v.want_swap and not v.may_swap and v.backoff_remaining_min > 0
+
+
 def test_breaker_trips_at_max():
     events = [(NOW - timedelta(minutes=m)).isoformat() for m in (1, 10, 20, 30)]
     assert perf.breaker_tripped(events, NOW, TH)  # 4 in 60m
