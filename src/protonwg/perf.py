@@ -18,11 +18,16 @@ Design constraints learned the hard way:
   throttle the exit IP in the first place, which would make the probe *cause*
   the badness it's trying to detect. So the probe is a small ICMP burst; load
   is read *passively* from the wg interface's byte counters.
-* **Idle latency lies.** A congested exit still pings ~50 ms when idle; the pain
-  only shows under load. So a latency sample only counts as evidence when the
-  probe window actually carried organic traffic (``loaded``). Idle-clean samples
-  are ignored rather than treated as "good" — if nobody's using the tunnel,
-  there's no problem to fix.
+* **Idle latency lies, but idle loss doesn't.** A congested exit still pings
+  ~50 ms when idle, so a *latency* sample only counts as evidence when the probe
+  window actually carried organic traffic (``loaded``). *Packet loss*, however,
+  is real whether or not the tunnel is loaded — a healthy exit doesn't drop
+  pings even when idle. So the hysteresis window keeps every ``loaded`` sample
+  (latency is meaningful) **and** every ``bad`` sample (loss fired, load or not),
+  and ignores only idle-*clean* samples — if nobody's using the tunnel and
+  nothing's dropping, there's no problem to fix. (Earlier this module discarded
+  all idle samples, which silently threw away the loss signal and let congested,
+  packet-dropping exits sail straight past the swap logic.)
 
 Everything here except :func:`probe_latency` / :func:`read_iface_bytes` is pure
 and unit-tested.
@@ -215,15 +220,28 @@ def update_baseline(baseline_ms: float | None, sample: PerfSample, *, alpha: flo
 def recent_for_logical(
     samples: Iterable[PerfSample], logical_id: str, limit: int
 ) -> list[PerfSample]:
-    """Most-recent `limit` *loaded* samples for `logical_id`, oldest-first."""
-    mine = [s for s in samples if s.logical_id == logical_id and s.loaded]
+    """
+    Most-recent `limit` *informative* samples for `logical_id`, oldest-first.
+
+    A sample is informative if it was ``loaded`` (latency is meaningful) **or**
+    flagged ``bad`` (packet loss fired, which is real whether or not the tunnel
+    was carrying traffic). Only idle-*clean* samples are skipped — they carry no
+    signal. This is what lets a congested, packet-dropping exit accumulate toward
+    a swap even when the probe never coincides with organic download traffic.
+    """
+    mine = [
+        s
+        for s in samples
+        if s.logical_id == logical_id and (s.loaded or s.bad)
+    ]
     return mine[-limit:]
 
 
 def sustained_bad(samples: list[PerfSample], logical_id: str, th: PerfThresholds) -> tuple[bool, int, int]:
     """
-    Hysteresis gate: bad in >= `need` of the last `window` loaded samples for
-    the current exit. Returns ``(is_sustained, bad_count, considered)``.
+    Hysteresis gate: bad in >= `need` of the last `window` *informative* samples
+    (loaded, or bad-via-loss) for the current exit.
+    Returns ``(is_sustained, bad_count, considered)``.
     """
     window = recent_for_logical(samples, logical_id, th.window)
     bad = sum(1 for s in window if s.bad)
@@ -305,7 +323,7 @@ def evaluate(
             bad_count=bad,
             considered=considered,
             reason=(
-                f"performance ok ({bad}/{considered} recent loaded samples bad; "
+                f"performance ok ({bad}/{considered} recent informative samples bad; "
                 f"need {th.need}/{th.window})."
             ),
         )
@@ -331,7 +349,7 @@ def evaluate(
     return PerfVerdict(
         True, True, False, 0.0, bad, considered,
         reason=(
-            f"performance sustained-bad ({bad}/{considered} loaded samples) — "
+            f"performance sustained-bad ({bad}/{considered} informative samples) — "
             "swapping to the best alternative exit."
         ),
     )

@@ -137,11 +137,45 @@ def test_two_bad_of_four_is_not_sustained():
     assert not s
 
 
-def test_idle_samples_dont_count_toward_window():
-    # Four idle samples + nothing loaded -> never sustained.
+def test_idle_clean_samples_dont_count_toward_window():
+    # Four idle *clean* samples -> no signal -> never sustained.
     seq = [_sample(loaded=False, bad=False) for _ in range(4)]
     s, _, n = perf.sustained_bad(seq, "lidA", TH)
     assert not s and n == 0
+
+
+def test_idle_loss_samples_do_count_toward_window():
+    # Regression: a congested exit dropping packets while the probe sees the
+    # tunnel idle (load never coincides with the ping burst). classify_bad flags
+    # these via loss; they must accumulate toward a swap, not be discarded.
+    seq = [_sample(loaded=False, bad=True) for _ in range(4)]
+    s, nbad, n = perf.sustained_bad(seq, "lidA", TH)
+    assert s and nbad == 4 and n == 4
+
+
+def test_idle_loss_mixed_with_idle_clean_counts_only_the_bad():
+    # Clean idle probes interspersed between lossy ones are skipped (no signal);
+    # the three lossy idle samples still reach the 3/4 bar.
+    seq = [
+        _sample(loaded=False, bad=True),
+        _sample(loaded=False, bad=False),
+        _sample(loaded=False, bad=True),
+        _sample(loaded=False, bad=False),
+        _sample(loaded=False, bad=True),
+    ]
+    s, nbad, n = perf.sustained_bad(seq, "lidA", TH)
+    assert s and nbad == 3 and n == 3
+
+
+def test_recent_window_keeps_loaded_and_bad_skips_idle_clean():
+    seq = [
+        _sample(loaded=True, bad=False),   # informative (loaded)
+        _sample(loaded=False, bad=False),  # skipped (idle clean)
+        _sample(loaded=False, bad=True),   # informative (loss)
+    ]
+    window = perf.recent_for_logical(seq, "lidA", 10)
+    assert len(window) == 2
+    assert all(s.loaded or s.bad for s in window)
 
 
 def test_other_logical_samples_ignored():
