@@ -33,6 +33,9 @@ from .paths import ProjectPaths
 
 WEB_DIR = Path(__file__).parent / "web"
 
+# Fire-and-forget maintenance actions (validated before the heavy apiserver import).
+_MAINTENANCE_ACTIONS = ("health-check", "swap-check", "refresh", "rebuild-pool")
+
 
 class RotateRequest(BaseModel):
     server: str | None = None  # optional logical_name, e.g. "UK#879"
@@ -144,6 +147,27 @@ def create_app(
             raise HTTPException(status_code=409, detail={"busy": True, "running_job_id": jobs.running_job_id()})
         audit(login, "speedtest", {}, job.id, "accepted")
         return {"job_id": job.id}
+
+    @app.post("/actions/{name}", status_code=202)
+    def action(name: str, login: str = Depends(require_user)) -> JSONResponse:
+        # Maintenance triggers (health-check / swap-check / refresh / rebuild-pool).
+        # Fire-and-forget, mirroring the legacy LAN API so the menu-bar app keeps
+        # these; distinct from the job-tracked /rotate and /speedtest.
+        # Validate the name BEFORE importing apiserver (which pulls proton/libcrypto)
+        # so an unknown action 404s cleanly and the import stays off the hot path.
+        if name not in _MAINTENANCE_ACTIONS:
+            raise HTTPException(status_code=404, detail=f"unknown action {name!r}")
+        import threading as _th
+
+        from .apiserver import ACTION_UNITS, run_rebuild_pool, trigger_unit
+
+        if name in ACTION_UNITS:
+            result = trigger_unit(ACTION_UNITS[name])
+            audit(login, f"action:{name}", {}, None, "triggered" if result["started"] else "failed")
+            return JSONResponse(result, status_code=202 if result["started"] else 502)
+        _th.Thread(target=lambda: run_rebuild_pool(paths.root), daemon=True).start()
+        audit(login, "action:rebuild-pool", {}, None, "triggered")
+        return JSONResponse({"started": True}, status_code=202)
 
     # ---- web app ----------------------------------------------------------
 

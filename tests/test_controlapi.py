@@ -142,6 +142,13 @@ def test_rotate_cooldown(tmp_path, monkeypatch):
     assert r2.status_code == 429 and "Retry-After" in r2.headers
 
 
+def test_actions_require_auth_and_reject_unknown(tmp_path):
+    c = TestClient(_app(tmp_path))
+    assert c.post("/actions/refresh").status_code == 403  # no header
+    r = c.post("/actions/not-a-thing", headers={"Tailscale-User-Login": LOGIN})
+    assert r.status_code == 404
+
+
 def test_second_job_is_rejected_409(tmp_path, monkeypatch):
     gate = threading.Event()
     monkeypatch.setattr(controlapi, "_do_speedtest", lambda *a, **k: gate.wait(2) or {"ok": True})
