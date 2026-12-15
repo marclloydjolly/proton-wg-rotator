@@ -18,11 +18,16 @@ Design constraints learned the hard way:
   throttle the exit IP in the first place, which would make the probe *cause*
   the badness it's trying to detect. So the probe is a small ICMP burst; load
   is read *passively* from the wg interface's byte counters.
-* **Idle latency lies.** A congested exit still pings ~50 ms when idle; the pain
-  only shows under load. So a latency sample only counts as evidence when the
-  probe window actually carried organic traffic (``loaded``). Idle-clean samples
-  are ignored rather than treated as "good" — if nobody's using the tunnel,
-  there's no problem to fix.
+* **Idle latency lies, but idle loss doesn't.** A congested exit still pings
+  ~50 ms when idle, so a *latency* sample only counts as evidence when the probe
+  window actually carried organic traffic (``loaded``). *Packet loss*, however,
+  is real whether or not the tunnel is loaded — a healthy exit doesn't drop
+  pings even when idle. So the hysteresis window keeps every ``loaded`` sample
+  (latency is meaningful) **and** every ``bad`` sample (loss fired, load or not),
+  and ignores only idle-*clean* samples — if nobody's using the tunnel and
+  nothing's dropping, there's no problem to fix. (Earlier this module discarded
+  all idle samples, which silently threw away the loss signal and let congested,
+  packet-dropping exits sail straight past the swap logic.)
 
 Everything here except :func:`probe_latency` / :func:`read_iface_bytes` is pure
 and unit-tested.
@@ -49,7 +54,19 @@ class PerfThresholds:
     rtt_mult: float = 3.0
     # A probe window counts as "loaded" if organic throughput exceeded this.
     load_min_mbit: float = 2.0
-    # Hysteresis: bad in >= `need` of the last `window` *loaded* samples.
+    # Active-load probe: a small bounded pull through the tunnel so throughput and
+    # latency-under-load are measured every tick instead of only when the user
+    # happens to be downloading. Throughput below this (when we actually moved
+    # bytes) is bad — this is what catches a congested exit that is simply *slow*
+    # without dropping packets.
+    active_min_mbit: float = 15.0
+    # Load%-tier proactive swap: when Proton's advertised Load for the current
+    # exit is at/above `load_tier_floor` AND a viable alternative is at least
+    # `load_tier_gap` points lower, treat the exit as overloaded (early warning,
+    # before throughput even collapses). Uses the same hysteresis window/need.
+    load_tier_floor: int = 55
+    load_tier_gap: int = 20
+    # Hysteresis: bad in >= `need` of the last `window` *informative* samples.
     window: int = 4
     need: int = 3
     # Exponential backoff between performance swaps.
@@ -110,6 +127,76 @@ def probe_latency(anchor: str, *, count: int, interval: float, timeout: int) -> 
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return None, 100.0
     return parse_ping(r.stdout)
+
+
+def download_probe(url: str, *, max_seconds: int) -> float | None:
+    """
+    Pull `url` through the default route (= the tunnel on this gateway), capped
+    at `max_seconds`, and return measured throughput in Mbit/s. Returns ``None``
+    if no bytes moved (endpoint unreachable / curl missing), so the caller treats
+    throughput as "unknown" rather than "slow".
+
+    Bounded two ways: the request asks for a small fixed byte count (the caller
+    builds that into `url`), and `max_seconds` caps the time. On a healthy fast
+    exit it finishes in a fraction of a second moving only those few MB (cheap);
+    on a congested exit the time cap stops it early moving even less — never a
+    saturating speedtest that would itself invite Proton's per-IP throttling.
+    """
+    try:
+        r = subprocess.run(
+            [
+                "curl", "-s", "-o", "/dev/null",
+                "--max-time", str(max_seconds),
+                "-w", "%{size_download} %{time_total}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=max_seconds + 5,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    try:
+        size_s, time_s = r.stdout.strip().split()
+        size = int(float(size_s))
+        secs = float(time_s)
+    except (ValueError, IndexError):
+        return None
+    if size <= 0 or secs <= 0:
+        return None
+    return mbit_per_s(size, secs)
+
+
+def active_probe(
+    anchor: str,
+    url: str,
+    *,
+    max_seconds: int,
+    ping_count: int,
+    ping_interval: float,
+    ping_timeout: int,
+) -> tuple[float | None, float, float | None]:
+    """
+    Generate a small bounded load and measure under it: pull `url` in a thread
+    while pinging `anchor` concurrently. Returns ``(rtt_ms, loss_pct, mbit)``.
+
+    The ping now overlaps real traffic, so RTT is genuine latency-under-load; the
+    download yields throughput. ``mbit`` is None if nothing downloaded.
+    """
+    import threading
+
+    box: dict[str, float | None] = {"mbit": None}
+
+    def _dl() -> None:
+        box["mbit"] = download_probe(url, max_seconds=max_seconds)
+
+    t = threading.Thread(target=_dl, daemon=True)
+    t.start()
+    rtt, loss = probe_latency(
+        anchor, count=ping_count, interval=ping_interval, timeout=ping_timeout
+    )
+    t.join(timeout=max_seconds + 5)
+    return rtt, loss, box["mbit"]
 
 
 def read_iface_bytes(rx_tx_reader) -> tuple[int | None, int | None]:
@@ -174,12 +261,18 @@ def classify_bad(
     loaded: bool,
     baseline_ms: float | None,
     th: PerfThresholds,
+    throughput_mbit: float | None = None,
 ) -> bool:
     """
     Is this probe evidence of a genuinely bad exit?
 
     * Packet loss over threshold is bad whether or not the window was loaded —
       loss doesn't need traffic to be meaningful.
+    * If we actively measured throughput (``throughput_mbit`` is not None) and it
+      came in below ``active_min_mbit`` while loaded, the exit is slow — bad even
+      with zero loss and fine latency. This is the "congested but not dropping"
+      case a passive ping can't see. ``None`` means we didn't move bytes this
+      tick (e.g. probe endpoint unreachable), so throughput says nothing.
     * High latency only counts when the window was *loaded* (idle latency on a
       congested exit looks fine, so we must not read it as either good or bad).
     * Total loss (rtt None) with a loaded window is bad.
@@ -188,6 +281,8 @@ def classify_bad(
         return True
     if not loaded:
         return False
+    if throughput_mbit is not None and throughput_mbit < th.active_min_mbit:
+        return True
     if rtt_ms is None:
         return True
     ceiling = th.rtt_floor_ms
@@ -215,15 +310,28 @@ def update_baseline(baseline_ms: float | None, sample: PerfSample, *, alpha: flo
 def recent_for_logical(
     samples: Iterable[PerfSample], logical_id: str, limit: int
 ) -> list[PerfSample]:
-    """Most-recent `limit` *loaded* samples for `logical_id`, oldest-first."""
-    mine = [s for s in samples if s.logical_id == logical_id and s.loaded]
+    """
+    Most-recent `limit` *informative* samples for `logical_id`, oldest-first.
+
+    A sample is informative if it was ``loaded`` (latency is meaningful) **or**
+    flagged ``bad`` (packet loss fired, which is real whether or not the tunnel
+    was carrying traffic). Only idle-*clean* samples are skipped — they carry no
+    signal. This is what lets a congested, packet-dropping exit accumulate toward
+    a swap even when the probe never coincides with organic download traffic.
+    """
+    mine = [
+        s
+        for s in samples
+        if s.logical_id == logical_id and (s.loaded or s.bad)
+    ]
     return mine[-limit:]
 
 
 def sustained_bad(samples: list[PerfSample], logical_id: str, th: PerfThresholds) -> tuple[bool, int, int]:
     """
-    Hysteresis gate: bad in >= `need` of the last `window` loaded samples for
-    the current exit. Returns ``(is_sustained, bad_count, considered)``.
+    Hysteresis gate: bad in >= `need` of the last `window` *informative* samples
+    (loaded, or bad-via-loss) for the current exit.
+    Returns ``(is_sustained, bad_count, considered)``.
     """
     window = recent_for_logical(samples, logical_id, th.window)
     bad = sum(1 for s in window if s.bad)
@@ -287,6 +395,50 @@ class PerfVerdict:
     reason: str
 
 
+def _gate(
+    want: bool,
+    bad: int,
+    considered: int,
+    label: str,
+    swap_reason: str,
+    perf_swap_events: list[str],
+    th: PerfThresholds,
+    now: datetime,
+) -> PerfVerdict:
+    """
+    Turn a raw "this exit is bad" signal into a swap verdict, applying the shared
+    circuit breaker and exponential backoff. `label` describes the signal (e.g.
+    "performance", "load") for the ok/holding messages; `swap_reason` is used
+    when the swap is actually allowed.
+    """
+    if not want:
+        return PerfVerdict(
+            want_swap=False, may_swap=False, breaker_tripped=False,
+            backoff_remaining_min=0.0, bad_count=bad, considered=considered,
+            reason=f"{label} ok ({bad}/{considered}; need {th.need}/{th.window}).",
+        )
+    if breaker_tripped(perf_swap_events, now, th):
+        remaining = backoff_remaining_minutes(perf_swap_events, now, th)
+        return PerfVerdict(
+            True, False, True, remaining, bad, considered,
+            reason=(
+                f"{label} bad ({bad}/{considered}) but circuit breaker tripped "
+                f"(>= {th.breaker_max} swaps in {th.breaker_window_min}m) — "
+                "holding and alerting instead of thrashing."
+            ),
+        )
+    remaining = backoff_remaining_minutes(perf_swap_events, now, th)
+    if remaining > 0:
+        return PerfVerdict(
+            True, False, False, remaining, bad, considered,
+            reason=(
+                f"{label} bad ({bad}/{considered}) but backoff holding "
+                f"{remaining:.0f}m more before another swap is allowed."
+            ),
+        )
+    return PerfVerdict(True, True, False, 0.0, bad, considered, reason=swap_reason)
+
+
 def evaluate(
     samples: list[PerfSample],
     current_logical_id: str,
@@ -296,44 +448,68 @@ def evaluate(
 ) -> PerfVerdict:
     now = now or _now()
     want, bad, considered = sustained_bad(samples, current_logical_id, th)
-    if not want:
-        return PerfVerdict(
-            want_swap=False,
-            may_swap=False,
-            breaker_tripped=False,
-            backoff_remaining_min=0.0,
-            bad_count=bad,
-            considered=considered,
-            reason=(
-                f"performance ok ({bad}/{considered} recent loaded samples bad; "
-                f"need {th.need}/{th.window})."
-            ),
-        )
-    tripped = breaker_tripped(perf_swap_events, now, th)
-    remaining = backoff_remaining_minutes(perf_swap_events, now, th)
-    if tripped:
-        return PerfVerdict(
-            True, False, True, remaining, bad, considered,
-            reason=(
-                f"performance bad ({bad}/{considered}) but circuit breaker tripped "
-                f"(>= {th.breaker_max} perf swaps in {th.breaker_window_min}m) — "
-                "holding and alerting instead of thrashing."
-            ),
-        )
-    if remaining > 0:
-        return PerfVerdict(
-            True, False, False, remaining, bad, considered,
-            reason=(
-                f"performance bad ({bad}/{considered}) but backoff holding "
-                f"{remaining:.0f}m more before another swap is allowed."
-            ),
-        )
-    return PerfVerdict(
-        True, True, False, 0.0, bad, considered,
-        reason=(
-            f"performance sustained-bad ({bad}/{considered} loaded samples) — "
+    return _gate(
+        want, bad, considered, "performance",
+        (
+            f"performance sustained-bad ({bad}/{considered} informative samples) — "
             "swapping to the best alternative exit."
         ),
+        perf_swap_events, th, now,
+    )
+
+
+# ---- Load%-tier proactive swap (pure) -------------------------------------
+
+
+def load_tier_overloaded(current_load: int, best_alt_load: int | None, th: PerfThresholds) -> bool:
+    """
+    Is the current exit overloaded *relative to what's available*? True when its
+    Proton Load is at/above the floor AND a viable alternative sits at least
+    `load_tier_gap` points lower. The relative gap (not an absolute ceiling) is
+    what lets this fire on a merely-busy exit when somewhere clearly better
+    exists, while never firing when the whole pool is equally loaded (nowhere
+    better to go — swapping would just thrash).
+    """
+    if best_alt_load is None:
+        return False
+    return current_load >= th.load_tier_floor and (current_load - best_alt_load) >= th.load_tier_gap
+
+
+def sustained_overloaded(
+    load_history: list[dict], logical_id: str, th: PerfThresholds
+) -> tuple[bool, int, int]:
+    """
+    Hysteresis over recent load-tier observations for the current exit: overloaded
+    in >= `need` of the last `window`. Each history item is
+    ``{"logical_id": str, "overloaded": bool}``. Returns
+    ``(is_sustained, overloaded_count, considered)``.
+    """
+    mine = [h for h in load_history if h.get("logical_id") == logical_id]
+    window = mine[-th.window:]
+    over = sum(1 for h in window if h.get("overloaded"))
+    return (len(window) >= th.need and over >= th.need, over, len(window))
+
+
+def evaluate_load_tier(
+    load_history: list[dict],
+    current_logical_id: str,
+    current_load: int,
+    best_alt_load: int | None,
+    perf_swap_events: list[str],
+    th: PerfThresholds,
+    now: datetime | None = None,
+) -> PerfVerdict:
+    now = now or _now()
+    want, over, considered = sustained_overloaded(load_history, current_logical_id, th)
+    gap = (current_load - best_alt_load) if best_alt_load is not None else 0
+    return _gate(
+        want, over, considered, "load",
+        (
+            f"load sustained-high: current exit at {current_load}% Load with an "
+            f"exit {gap} points lower available — proactively swapping before "
+            "throughput collapses."
+        ),
+        perf_swap_events, th, now,
     )
 
 
