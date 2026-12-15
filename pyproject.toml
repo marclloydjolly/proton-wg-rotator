@@ -10,6 +10,14 @@ dependencies = [
     "proton-client",
 ]
 
+[project.optional-dependencies]
+# The FastAPI control API + web app (`protonwg control-api`). Kept optional so a
+# plain rotator install stays lean; the gateway installs with `.[control]`.
+control = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
 [project.scripts]
 protonwg = "protonwg.cli:main"
 

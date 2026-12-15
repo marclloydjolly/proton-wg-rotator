@@ -1,0 +1,26 @@
+[Unit]
+Description=ProtonVPN WireGuard rotator control API (FastAPI + web app)
+Documentation=https://github.com/marclloydjolly/proton-wg-rotator
+After=network.target
+
+[Service]
+Type=simple
+# Must run as root: triggers rotations (writes /etc/wireguard/wg0.conf, `wg`),
+# reads session/library, runs speedtests through the tunnel.
+User=root
+WorkingDirectory=REPLACE_WITH_PROJECT_ROOT
+
+# Binds LOOPBACK ONLY. The sole ingress is `tailscale serve`, which injects the
+# trusted Tailscale-User-Login header the API authorises against. Never bind this
+# to a LAN/public address — that would make the identity header spoofable.
+# The allowed login is read from state/control.toml (allowed_login = "..."),
+# or set it here with Environment=PROTONWG_TS_LOGIN=you@example.com
+ExecStart=REPLACE_WITH_PROJECT_ROOT/.venv/bin/protonwg control-api --bind-host 127.0.0.1 --bind-port 8788
+
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

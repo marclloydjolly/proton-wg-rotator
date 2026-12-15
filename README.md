@@ -379,6 +379,20 @@ Do NOT bind to `0.0.0.0` without adding an auth layer.
 
 ---
 
+## Control API + Home-Screen web app (v0.4.0+)
+
+`protonwg control-api` is a FastAPI service that adds **on-demand rotations and
+speedtests** (as async jobs), rotation/speedtest/audit history, and a small
+add-to-Home-Screen **web app** — published **only over Tailscale** and
+authenticated by your Tailscale identity (`Tailscale-User-Login`). Install it
+with the `control` extra (`pip install -e ".[control]"`), publish it with
+`tailscale serve`, and open `https://<magicdns-name>/` on your phone.
+
+See **[docs/control-api.md](docs/control-api.md)** for endpoints, the security
+model, systemd units, and the required Tailscale-bypass policy routing.
+
+---
+
 ## Architecture
 
 ### Files on disk

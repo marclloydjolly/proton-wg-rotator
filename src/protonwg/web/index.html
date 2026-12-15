@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f14">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Rotator">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <link rel="icon" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <title>VPN Rotator</title>
+</head>
+<body>
+  <header>
+    <h1>VPN Rotator</h1>
+    <span class="ver" id="ver"></span>
+  </header>
+
+  <section class="card" id="status-card">
+    <h2>Current exit</h2>
+    <div id="status-body"><div class="muted">Loading…</div></div>
+  </section>
+
+  <div class="actions">
+    <button class="primary" id="btn-speedtest">Test Speed</button>
+    <button class="danger" id="btn-rotate">Rotate</button>
+  </div>
+
+  <div class="progress" id="progress">
+    <div class="label"><span id="prog-kind"></span><span id="prog-msg"></span></div>
+    <div class="bar"><i id="prog-bar"></i></div>
+  </div>
+
+  <section class="card">
+    <h2>Speed history</h2>
+    <svg class="chart" id="chart" viewBox="0 0 320 150" preserveAspectRatio="none"></svg>
+    <div class="legend">
+      <span class="down"><i></i>Download</span>
+      <span class="up"><i></i>Upload</span>
+      <span id="chart-latest" style="margin-left:auto"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Rotation history</h2>
+    <ul class="hist" id="hist"><li class="muted">Loading…</li></ul>
+  </section>
+
+  <div class="toast" id="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

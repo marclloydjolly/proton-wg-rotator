@@ -1,0 +1,16 @@
+[Unit]
+Description=Keep Tailscale underlay traffic off the ProtonVPN tunnel (policy-routing bypass)
+Documentation=https://github.com/marclloydjolly/proton-wg-rotator
+Wants=network-online.target
+After=network-online.target
+# Re-apply after tailscaled so our higher-priority rule sits above the ones
+# Tailscale installs on startup (ours wins regardless, but keep it tidy).
+After=tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=REPLACE_WITH_PROJECT_ROOT/scripts/tsbypass.sh
+
+[Install]
+WantedBy=multi-user.target

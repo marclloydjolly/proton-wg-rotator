@@ -59,3 +59,21 @@ class ProjectPaths:
     @property
     def api_token(self) -> Path:
         return self.state_dir / "api-token"
+
+    # control API (FastAPI) stores
+    @property
+    def control_config(self) -> Path:
+        """TOML holding the allowed Tailscale login (and future control knobs)."""
+        return self.state_dir / "control.toml"
+
+    @property
+    def speedtests_log(self) -> Path:
+        return self.state_dir / "speedtests.jsonl"
+
+    @property
+    def rotations_log(self) -> Path:
+        return self.state_dir / "rotations.jsonl"
+
+    @property
+    def audit_log(self) -> Path:
+        return self.state_dir / "audit.jsonl"

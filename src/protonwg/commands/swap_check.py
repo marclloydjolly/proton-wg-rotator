@@ -18,6 +18,7 @@ from ..hotloop import (
     get_tunnel_snapshot,
     rank_pool,
 )
+from ..events import append_event
 from ..library import Library
 from ..notifier import (
     SwapReport,
@@ -27,6 +28,26 @@ from ..notifier import (
 )
 from ..paths import ProjectPaths
 from .. import perf as perfmod
+
+
+def _log_rotation(paths: ProjectPaths, decision, result, trigger: str) -> None:
+    """Append an automatic rotation to rotations.jsonl so /rotations shows it."""
+    try:
+        append_event(
+            paths.rotations_log,
+            {
+                "source": "auto",
+                "trigger": trigger,  # "score" | "perf"
+                "ok": result.ok,
+                "from_logical": decision.current_entry.logical_name if decision.current_entry else None,
+                "to_logical": decision.target.logical_name if decision.target else None,
+                "to_ip": decision.target.endpoint_ip if decision.target else None,
+                "result": "ok" if result.ok else ("rolled_back" if result.rolled_back else "failed"),
+                "reason": decision.reason,
+            },
+        )
+    except Exception:  # noqa: BLE001 — logging must never break a swap
+        pass
 
 
 def _to_swap_report(decision, result, host) -> SwapReport:
@@ -150,6 +171,7 @@ def run(args: argparse.Namespace) -> int:
     state.last_swap_result = "ok" if result.ok else ("rolled_back" if result.rolled_back else "failed")
     state.swap_count_total += 1
     state.save(paths.hotloop_state)
+    _log_rotation(paths, decision, result, trigger="score")
 
     # Email.
     cfg = load_config(paths.notify_config)
@@ -388,6 +410,7 @@ def _maybe_perf_swap(
         state.perf_swap_events = (state.perf_swap_events + [now_iso])[-50:]
         state.perf_cooldown[current_lid] = now_iso
     state.save(paths.hotloop_state)
+    _log_rotation(paths, decision, result, trigger="perf")
 
     cfg = load_config(paths.notify_config)
     report = _to_swap_report(decision, result, current_hostname())
