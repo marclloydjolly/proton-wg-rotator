@@ -22,6 +22,13 @@ function toast(msg) {
   toast._t = setTimeout(() => t.classList.remove("show"), 2600);
 }
 
+// Speed with a unit, switching to Gbps at/above 1000 Mbps so multi-gig links
+// read cleanly (e.g. "1.50 Gbps" instead of "1500 Mbps").
+function fmtSpeed(mbps) {
+  if (mbps == null) return "—";
+  return mbps >= 1000 ? (mbps / 1000).toFixed(2) + " Gbps" : Math.round(mbps) + " Mbps";
+}
+
 function ago(iso) {
   if (!iso) return "—";
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
@@ -77,9 +84,9 @@ async function loadSpeed() {
   };
   const gridY = [0.25, 0.5, 0.75].map((f) => `<line x1="${pad}" x2="${W - pad}" y1="${(H * f).toFixed(0)}" y2="${(H * f).toFixed(0)}" stroke="#273340" stroke-width="1"/>`).join("");
   svg.innerHTML = gridY + line("down_mbit", "#4aa8ff") + line("up_mbit", "#3fb950") +
-    `<text x="${pad}" y="12" fill="#8b98a5" font-size="10">${Math.round(max)} Mbps</text>`;
+    `<text x="${pad}" y="12" fill="#8b98a5" font-size="10">${fmtSpeed(max)}</text>`;
   const last = tests[tests.length - 1];
-  $("chart-latest").textContent = last ? `↓${last.down_mbit ?? "—"} ↑${last.up_mbit ?? "—"} Mbps` : "";
+  $("chart-latest").textContent = last ? `↓${fmtSpeed(last.down_mbit)} ↑${fmtSpeed(last.up_mbit)}` : "";
 }
 
 // ---- rotation history -----------------------------------------------------
@@ -144,7 +151,7 @@ async function testSpeed() {
     const { job_id } = await api("/speedtest", { method: "POST" });
     await pollJob(job_id, (j) => {
       const r = j.result || {};
-      toast(`↓${r.down_mbit ?? "—"} ↑${r.up_mbit ?? "—"} Mbps`);
+      toast(`↓${fmtSpeed(r.down_mbit)} ↑${fmtSpeed(r.up_mbit)}`);
       loadSpeed();
     });
   } catch (e) {
